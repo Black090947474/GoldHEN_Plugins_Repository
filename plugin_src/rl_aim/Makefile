@@ -1,2 +1,2 @@
-include ../button_swap/Makefile
+include ../plugin_template/Makefile
 LDFLAGS += -lScePad
