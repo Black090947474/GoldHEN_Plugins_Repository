@@ -292,6 +292,108 @@ static void recover(OrbisPadData *d, const Car *c) {
     } else d->leftStick.x = axis(wrap(vyaw - c->yaw) * 1.5f);
 }
 
+// ---------- wavedash: ground and wall (thresholds need tuning) ----------
+static uint64_t g_dash_start = 0;
+static int g_dash_wall = 0;   // 0 = floor, else roll direction toward the wall
+
+static float wall_gap(V3 p) { return fminf(SIDE_X - fabsf(p.x), GOAL_Y - fabsf(p.y)); }
+
+static int run_dash(OrbisPadData *d, const Car *c) {
+    static uint64_t dodge_at = 0;
+    if (!g_dash_start) { dodge_at = 0; return 0; }
+    uint64_t now = sceKernelGetProcessTime(), ms = (now - g_dash_start) / 1000;
+    d->analogButtons.r2 = 255; d->buttons |= BTN_R2;
+
+    if (dodge_at) {                                 // hold the dodge briefly
+        if ((now - dodge_at) < 80000) { d->buttons |= BTN_CROSS; d->leftStick.y = 0; }
+        else if ((now - dodge_at) > 350000) { g_dash_start = 0; dodge_at = 0; }
+        return 1;
+    }
+    if (ms < 50) { d->buttons |= BTN_CROSS; return 1; }
+
+    int touch;
+    if (!g_dash_wall) {
+        d->leftStick.y = 195;                       // nose slightly up
+        touch = ms > 250 && c->vel.z < 0 && c->pos.z < 45.0f;
+    } else {
+        if (ms < 220) { d->buttons |= BTN_SQUARE; d->leftStick.x = axis((float)g_dash_wall); }
+        d->leftStick.y = 180;
+        touch = ms > 230 && wall_gap(c->pos) < 55.0f;
+    }
+    if (touch && ms < 1100) dodge_at = now;
+    else if (ms >= 1100) g_dash_start = 0;
+    return 1;
+}
+
+static void start_dash(int wall) {
+    if (!g_dash_start && !g_macro) { g_dash_start = sceKernelGetProcessTime(); g_dash_wall = wall; }
+}
+
+// ---------- driving ----------
+static float steer_to(const Car *c, V3 tgt) {
+    static float last_yaw = 0, rate = 0;
+    static uint64_t last = 0;
+    uint64_t now = sceKernelGetProcessTime();
+    float dt = (now - last) / 1e6f;
+    if (dt > 0.008f) {
+        rate = dt < 0.1f ? wrap(c->yaw - last_yaw) / dt : 0;
+        last_yaw = c->yaw; last = now;
+    }
+    float err = wrap(atan2f(tgt.y - c->pos.y, tgt.x - c->pos.x) - c->yaw);
+    return clampf(err * 3.0f - rate * 0.25f, -1, 1);    // damped, less wobble
+}
+
+// throttle / brake / boost so the car has `want` speed
+static void set_speed(OrbisPadData *d, const Car *c, float want, float err) {
+    float fwd = c->vel.x * cosf(c->yaw) + c->vel.y * sinf(c->yaw);
+    d->analogButtons.r2 = 0; d->buttons &= ~(BTN_R2 | BTN_L2 | BTN_CIRCLE);
+    d->analogButtons.l2 = 0;
+    if (fwd > want + 250.0f) { d->analogButtons.l2 = 255; d->buttons |= BTN_L2; return; }
+    if (fwd > want + 40.0f) return;                     // coast
+    d->analogButtons.r2 = 255; d->buttons |= BTN_R2;
+    if (want > 1400.0f && fwd < want - 100.0f && fwd < 2200.0f &&
+        c->boost > 0.02f && fabsf(err) < 0.3f)
+        d->buttons |= BTN_CIRCLE;
+}
+
+// ---------- shooting geometry ----------
+static V3 pick_goal_point(const State *s, V3 ball, float dir) {
+    float near_x = 0, best = 1e9f;
+    for (int i = 0; i < s->nopp; i++) {             // opponent closest to their goal
+        float gd = fabsf(dir * GOAL_Y - s->opp[i].pos.y);
+        if (gd < best) { best = gd; near_x = s->opp[i].pos.x; }
+    }
+    V3 g = {near_x > 0 ? -450.0f : 450.0f, dir * (GOAL_Y + 100.0f), 0};
+    if (fabsf(ball.y - dir * GOAL_Y) < 1500.0f) g.x = 0;   // tight angle: middle
+    return g;
+}
+
+// does the ball fly into our own goal soon?
+static int threat(const State *s, float dir, V3 *where, float *when) {
+    V3 p = s->ball, v = s->bvel;
+    for (float t = 0; t < 3.0f; t += 1.0f / 30.0f) {
+        step_ball(&p, &v, 1.0f / 30.0f);
+        if (p.y * -dir > GOAL_Y - 150.0f && fabsf(p.x) < GOAL_W && p.z < GOAL_H) {
+            *where = p; *when = t; return 1;
+        }
+    }
+    return 0;
+}
+
+// nearest big boost pad (standard arena positions)
+static V3 big_pad(V3 me, float dir) {
+    static const float P[6][2] = {{-3584, 0}, {3584, 0}, {-3072, -4096},
+                                  {3072, -4096}, {-3072, 4096}, {3072, 4096}};
+    V3 best = {0, 0, 0};
+    float bd = 1e9f;
+    for (int i = 0; i < 6; i++) {
+        if (P[i][1] * dir > 1000.0f) continue;       // don't run upfield for boost
+        float d = hypotf(P[i][0] - me.x, P[i][1] - me.y);
+        if (d < bd) { bd = d; best.x = P[i][0]; best.y = P[i][1]; }
+    }
+    return best;
+}
+
 // ---------- the bot ----------
 static void bot(OrbisPadData *d, const State *s) {
     const Car *me = &s->me;
@@ -299,85 +401,130 @@ static void bot(OrbisPadData *d, const State *s) {
     int ground = (me->flags & 0x10) != 0;
     float dir = me->team == 0 ? 1.0f : -1.0f;       // direction of the enemy goal
 
-    // the bot owns the controls
     d->buttons &= ~(BTN_CROSS | BTN_CIRCLE | BTN_SQUARE | BTN_L2 | BTN_R2);
     d->leftStick.x = d->leftStick.y = 128;
     d->rightStick.x = d->rightStick.y = 128;
     d->analogButtons.l2 = d->analogButtons.r2 = 0;
     if (run_macro(d)) return;
+    if (run_dash(d, me)) return;
 
     V3 hit;
     float t = intercept(s, &hit);
-
     float opp_d = 1e9f;
     for (int i = 0; i < s->nopp; i++) opp_d = fminf(opp_d, dist2d(s->opp[i].pos, s->ball));
     float my_d = dist2d(me->pos, s->ball);
+    float speed = hypotf(me->vel.x, me->vel.y);
+    float height = s->ball.z - me->pos.z;
 
-    // aerial / air dribble in progress
-    if (g_air_start) {
+    if (g_air_start) {                              // aerial / air dribble
         uint64_t ms = (now - g_air_start) / 1000;
-        V3 tgt = hit;
-        float gx = -hit.x, gy = dir * GOAL_Y - hit.y, gl = hypotf(gx, gy) + 1;
-        tgt.x -= gx / gl * 90.0f;                   // slightly behind and below
-        tgt.y -= gy / gl * 90.0f;
-        tgt.z -= 40.0f;
+        V3 goal = pick_goal_point(s, hit, dir), tgt = hit;
+        float gx = goal.x - hit.x, gy = goal.y - hit.y, gl = hypotf(gx, gy) + 1;
+        tgt.x -= gx / gl * 90.0f; tgt.y -= gy / gl * 90.0f; tgt.z -= 45.0f;
         d->analogButtons.r2 = 255; d->buttons |= BTN_R2;
         if (ms < 200) { d->buttons |= BTN_CROSS | BTN_CIRCLE; d->leftStick.y = 255; }
         else if (ms < 240) d->buttons |= BTN_CIRCLE;
-        else if (ms < 300) d->buttons |= BTN_CROSS | BTN_CIRCLE;   // stick neutral: no dodge
+        else if (ms < 300) d->buttons |= BTN_CROSS | BTN_CIRCLE;
         else air_control(d, me, tgt, t);
         if (ms > 400 && (ground || me->boost < 0.02f || ms > 5000)) g_air_start = 0;
         return;
     }
     if (!ground) { recover(d, me); d->analogButtons.r2 = 255; d->buttons |= BTN_R2; return; }
 
-    // where to drive
-    int kickoff = fabsf(s->ball.x) < 10 && fabsf(s->ball.y) < 10 && hypotf(s->bvel.x, s->bvel.y) < 10;
-    float gx = -hit.x, gy = dir * GOAL_Y - hit.y, gl = hypotf(gx, gy) + 1;
-    float back = fminf(dist2d(me->pos, hit) * 0.35f, 900.0f);
-    V3 tgt = {hit.x - gx / gl * back, hit.y - gy / gl * back, 0};
-    int defend = !kickoff && opp_d < my_d * 0.6f && s->ball.y * dir < 1500.0f;
-    int wrong_side = (me->pos.y - s->ball.y) * dir > 300.0f;
-    if (defend || (wrong_side && s->ball.y * dir < 0)) {
-        tgt.x = clampf(s->ball.x * 0.4f, -700, 700);
-        tgt.y = -dir * (GOAL_Y - 700.0f);
-        if (dist2d(me->pos, s->ball) < 700.0f && !wrong_side) tgt = hit;
+    if (me->pos.z > 150.0f) {                       // on a wall
+        float roll_to_down = sinf(me->roll) > 0 ? 1.0f : -1.0f;
+        d->leftStick.x = axis(me->pitch < -1.1f ? 0 : roll_to_down);
+        d->analogButtons.r2 = 255; d->buttons |= BTN_R2;
+        if (me->pitch < -0.9f && me->pos.z > 350.0f && speed < 1900.0f)
+            start_dash(sinf(me->roll) > 0 ? -1 : 1);       // wall dash
+        return;
     }
-    if (kickoff) tgt = s->ball;
-    tgt.x = clampf(tgt.x, -SIDE_X + 200, SIDE_X - 200);
-    tgt.y = clampf(tgt.y, -GOAL_Y + 100, GOAL_Y - 100);
+
+    int kickoff = fabsf(s->ball.x) < 10 && fabsf(s->ball.y) < 10 &&
+                  hypotf(s->bvel.x, s->bvel.y) < 10;
+    if (kickoff) {
+        d->leftStick.x = axis(steer_to(me, s->ball));
+        set_speed(d, me, 2300.0f, 0);
+        if (my_d < 620) start_macro(&M_FRONT);
+        else if (my_d > 2000 && speed > 900) start_macro(&M_SPEED);
+        return;
+    }
+
+    // ---- choose a tactic ----
+    V3 tgt, save_p;
+    float want = 2300.0f, save_t = 0;
+    int shoot = 0, may_hit = 1;
+    V3 goal = pick_goal_point(s, hit, dir);
+    int goalside = (hit.y - me->pos.y) * dir > 0;     // ball is ahead of us
+    int first = my_d <= opp_d * 1.25f || s->nopp == 0;
+
+    if (threat(s, dir, &save_p, &save_t)) {           // 1. save
+        tgt = goalside ? save_p : hit;
+        if (!goalside) { tgt.x = clampf(save_p.x, -700, 700); tgt.y = -dir * (GOAL_Y - 150.0f); }
+    } else if (hit.y * dir < -2500.0f && goalside) {  // 2. clear sideways and away
+        goal.x = hit.x > 0 ? SIDE_X : -SIDE_X;
+        goal.y = hit.y + dir * 2000.0f;
+        shoot = 1;
+    } else if (goalside && first) {                   // 3. attack
+        shoot = 1;
+    } else if (me->boost < 0.2f && opp_d > 1500.0f && my_d > 2500.0f) {  // 4. refill
+        tgt = big_pad(me->pos, dir);
+        may_hit = 0;
+    } else {                                          // 5. rotate back / shadow
+        tgt.x = clampf(s->ball.x * 0.35f, -700, 700);
+        tgt.y = clampf(s->ball.y - dir * 2200.0f, -GOAL_Y + 300, GOAL_Y - 300);
+        tgt.z = 0;
+        want = dist2d(me->pos, tgt) * 1.5f;
+        may_hit = !goalside ? 0 : 1;
+    }
+
+    if (shoot) {
+        float gx = goal.x - hit.x, gy = goal.y - hit.y, gl = hypotf(gx, gy) + 1;
+        float ux = gx / gl, uy = gy / gl;
+        V3 contact = {hit.x - ux * 140.0f, hit.y - uy * 140.0f, hit.z};
+        float cd = dist2d(me->pos, contact);
+        float line = fabsf(wrap(atan2f(uy, ux) - atan2f(contact.y - me->pos.y,
+                                                       contact.x - me->pos.x)));
+        // the worse the angle, the further behind the ball we aim first
+        float off = clampf(cd * 0.55f * fminf(line, 1.3f), 0, 1300.0f);
+        tgt.x = contact.x - ux * off; tgt.y = contact.y - uy * off; tgt.z = 0;
+        if (line < 0.25f && cd < 500.0f) { tgt = hit; tgt.x += ux * 60; tgt.y += uy * 60; }
+        float path = dist2d(me->pos, tgt) + off;
+        want = 2300.0f;
+        if (hit.z > 150.0f && t > 0.2f) want = clampf(path / t, 500.0f, 2300.0f);  // arrive on time
+        if (line > 1.2f && cd < 700.0f) want = 900.0f;                             // room to turn
+    }
+    tgt.x = clampf(tgt.x, -SIDE_X + 150, SIDE_X - 150);
+    tgt.y = clampf(tgt.y, -GOAL_Y + 60, GOAL_Y - 60);
 
     float err = wrap(atan2f(tgt.y - me->pos.y, tgt.x - me->pos.x) - me->yaw);
     float to_tgt = dist2d(me->pos, tgt);
-    float speed = hypotf(me->vel.x, me->vel.y);
-    float height = s->ball.z - me->pos.z;
+    d->leftStick.x = axis(steer_to(me, tgt));
+    if (fabsf(err) > 1.3f) want = fminf(want, 1200.0f);
+    set_speed(d, me, want, err);
 
-    d->leftStick.x = axis(err * 2.2f);
-    d->analogButtons.r2 = 255; d->buttons |= BTN_R2;
+    if (fabsf(err) > 2.5f && to_tgt > 900 && speed < 900) { start_macro(&M_HALF); return; }
+    if (fabsf(err) > 1.5f && speed > 500) { d->buttons |= BTN_SQUARE; return; }
 
-    if (fabsf(err) > 2.5f && to_tgt > 900 && speed < 900) start_macro(&M_HALF);
-    else if (fabsf(err) > 1.5f && speed > 500) d->buttons |= BTN_SQUARE;
-    else if (kickoff) {
-        d->buttons |= BTN_CIRCLE;
-        if (my_d < 650) start_macro(&M_FRONT);
-        else if (my_d > 2000 && speed > 900 && fabsf(err) < 0.12f) start_macro(&M_SPEED);
+    // ---- touches ----
+    float ball_err = fabsf(wrap(atan2f(s->ball.y - me->pos.y, s->ball.x - me->pos.x) - me->yaw));
+    float aim_err = fabsf(wrap(atan2f(goal.y - s->ball.y, goal.x - s->ball.x) - me->yaw));
+    if (may_hit) {
+        if (my_d < 180 && height > 100 && height < 250 && aim_err < 0.6f) start_macro(&M_MUSTY);
+        else if (me->boost > 0.4f && hit.z > 320 && fabsf(err) < 0.25f && t < 2.5f &&
+                 hit.y * dir > me->pos.y * dir &&
+                 dist2d(me->pos, hit) < 1.6f * speed * t + 500) g_air_start = now;
+        else if (me->boost > 0.6f && opp_d > 1800 && my_d < 450 && height > 90 &&
+                 height < 350 && s->bvel.z > 250 && aim_err < 0.5f) g_air_start = now;
+        else if (my_d < 320 && height > 130 && height < 300 && ball_err < 0.35f &&
+                 aim_err < 0.8f) d->buttons |= BTN_CROSS;
+        else if (my_d < 300 && height < 130 && ball_err < 0.25f && aim_err < 0.45f)
+            start_macro(&M_FRONT);                    // flip only when it goes goalward
     }
-    else if (my_d < 180 && height > 100 && height < 250) start_macro(&M_MUSTY);
-    else if (me->boost > 0.4f && hit.z > 320 && fabsf(err) < 0.3f && t < 2.5f &&
-             dist2d(me->pos, hit) < 1.6f * speed * t + 500)
-        g_air_start = now;                                   // aerial
-    else if (me->boost > 0.6f && opp_d > 1800 && my_d < 450 && height > 90 && height < 350 &&
-             s->bvel.z > 250 && fabsf(err) < 0.35f)
-        g_air_start = now;                                   // air dribble attempt
-    else if (my_d < 320 && height > 130 && height < 300 && fabsf(err) < 0.4f)
-        d->buttons |= BTN_CROSS;                             // jump shot
-    else if (my_d < 380 && height < 130 && fabsf(err) < 0.25f)
-        start_macro(&M_FRONT);                               // flip shot
-    else if (fabsf(err) < 0.3f && me->boost > 0.05f && speed < 2200 &&
-             (to_tgt > 1500 || opp_d < my_d + 400))
-        d->buttons |= BTN_CIRCLE;
-    else if (fabsf(err) < 0.1f && to_tgt > 2500 && speed > 1100 && me->boost < 0.1f)
-        start_macro(&M_FRONT);                               // flip for speed
+    // ground wavedash for speed when there is a long straight
+    if (!g_macro && !g_air_start && fabsf(err) < 0.08f && me->boost < 0.3f &&
+        to_tgt > 2200 && my_d > 1500 && speed > 900 && speed < 1900 && want > 2000)
+        start_dash(0);
 }
 
 static void on_pad(OrbisPadData *d) {
@@ -390,6 +537,7 @@ static void on_pad(OrbisPadData *d) {
         on = !on;
         g_macro = 0;
         g_air_start = 0;
+        g_dash_start = 0;
         if (on && !g_base) Notify(TEX_ICON_SYSTEM, "Falsche Spielversion - Bot gesperrt");
         else Notify(TEX_ICON_SYSTEM, on ? "Bot AN" : "Bot AUS");
     }
@@ -397,7 +545,7 @@ static void on_pad(OrbisPadData *d) {
 
     static State s;
     if (read_state(&s)) bot(d, &s);
-    else { g_macro = 0; g_air_start = 0; }
+    else { g_macro = 0; g_air_start = 0; g_dash_start = 0; }
 }
 
 // ---------- hooks (method taken from gamepad_helper) ----------
