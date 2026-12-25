@@ -1,0 +1,4 @@
+source/nexto.bin and source/nexto.h are adapted from Nexto, part of Necto by Rolv-Arild
+and contributors (https://github.com/Rolv-Arild/Necto).
+Licensed CC BY-NC-SA 4.0 (see LICENSE-NEXTO): non-commercial use only, share alike.
+Changes: weights extracted to a flat blob, network and observation builder rewritten in C.
