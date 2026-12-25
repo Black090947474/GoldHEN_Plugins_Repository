@@ -304,4 +304,5 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
     UNHOOK(scePadReadState);
     UNHOOK(scePadRead);
     return 0;
-}
+}}int module_start(size_t argc, const void *args) { return 0; }
+int module_stop(size_t argc, const void *args) { return 0; }
