@@ -5,6 +5,7 @@
 #include <orbis/_types/pad.h>
 #include "plugin_common.h"
 #include "Common.h"
+#include <Patcher.h>
 
 attr_public const char *g_pluginName = "rl_aim";
 attr_public const char *g_pluginDesc = "Rocket League offline ball assist";
@@ -45,7 +46,12 @@ static uint64_t OFF_ROTATION = UNSET;  // int32[3] pitch,yaw,roll in actor
 #define BTN_CIRCLE 0x2000   // boost (default bindings assumed)
 #define BTN_CROSS  0x4000   // jump
 #define BTN_SQUARE 0x8000   // powerslide / air roll
-#define BTN_TOUCH  0x100000 // bot on/off
+#define BTN_TOUCH  0x100000 // open/close menu
+#define BTN_UP     0x0010
+#define BTN_RIGHT  0x0020
+#define BTN_DOWN   0x0040
+#define BTN_LEFT   0x0080
+#define BTN_L1     0x0400
 
 // bot tuning (assumptions)
 #define GOAL_Y       5120.0f  // standard arena
@@ -115,10 +121,24 @@ static const Step S_HALFFLIP[] = {
     {80, BTN_CROSS, 128, 255}, {60, 0, 128, 255}, {90, BTN_CROSS, 128, 255},
     {250, BTN_CIRCLE, 128, 0}, {350, BTN_SQUARE, 255, 0}, {200, 0, 128, 128}};
 
+static const Step S_SPEEDFLIP[] = {
+    {80, BTN_CROSS | BTN_CIRCLE, 190, 128}, {40, BTN_CIRCLE, 190, 128},
+    {60, BTN_CROSS | BTN_CIRCLE, 225, 0}, {450, BTN_CIRCLE, 190, 255},
+    {250, BTN_CIRCLE, 128, 128}};
+static const Step S_WAVEDASH[] = {
+    {60, BTN_CROSS, 128, 128}, {350, 0, 128, 190},
+    {80, BTN_CROSS, 128, 0}, {300, 0, 128, 128}};
+static const Step S_FASTAERIAL[] = {
+    {200, BTN_CROSS | BTN_CIRCLE, 128, 255}, {30, BTN_CIRCLE, 128, 128},
+    {60, BTN_CROSS | BTN_CIRCLE, 128, 128}, {200, BTN_CIRCLE, 128, 255}};
+
 #define MACRO(a) { a, (int)(sizeof(a) / sizeof(a[0])) }
 static const Macro M_MUSTY     = MACRO(S_MUSTY);
 static const Macro M_FRONTFLIP = MACRO(S_FRONTFLIP);
 static const Macro M_HALFFLIP  = MACRO(S_HALFFLIP);
+static const Macro M_SPEEDFLIP = MACRO(S_SPEEDFLIP);
+static const Macro M_WAVEDASH  = MACRO(S_WAVEDASH);
+static const Macro M_FASTAERIAL = MACRO(S_FASTAERIAL);
 
 static const Macro *g_macro = 0;
 static uint64_t g_macro_start = 0;
@@ -239,48 +259,106 @@ static void bot(OrbisPadData *d, const State *s) {
         d->buttons |= BTN_CIRCLE;                     // boost
 }
 
+// ---------- menu (PS4 notifications, no renderer needed) ----------
+enum { F_MUSTY, F_FRONT, F_HALF, F_SPEED, F_WAVE, F_AERIAL, F_BOOST,
+       F_AIM, F_BOT, F_COUNT };
+
+static const char *F_NAME[F_COUNT] = {
+    "Musty (L3)", "Front-Flip (hoch)", "Half-Flip (runter)",
+    "Speed-Flip (rechts)", "Wavedash (links)", "Fast-Aerial (L1)",
+    "Auto-Boost bei Vollgas", "Ball-Aimbot (R1)", "Bot"};
+
+static int g_on[F_COUNT] = {1, 1, 1, 1, 1, 1, 0, 0, 0};
+static int g_menu = 0, g_sel = 0;
+
+static int has_offsets(void) {
+    return g_base && OFF_NETMODE != UNSET && OFF_LOCATION != UNSET &&
+           OFF_VELOCITY != UNSET && OFF_ROTATION != UNSET;
+}
+
+static void show_item(void) {
+    int locked = (g_sel == F_AIM || g_sel == F_BOT) && !has_offsets();
+    Notify(TEX_ICON_SYSTEM, "RL Menu %d/%d\n%s: %s", g_sel + 1, F_COUNT,
+           F_NAME[g_sel],
+           locked ? "GESPERRT (Offsets fehlen)" : g_on[g_sel] ? "AN" : "AUS");
+}
+
+static void menu_input(uint32_t pressed) {
+    if (pressed & BTN_DOWN) g_sel = (g_sel + 1) % F_COUNT;
+    if (pressed & BTN_UP)   g_sel = (g_sel + F_COUNT - 1) % F_COUNT;
+    if (pressed & BTN_CROSS) {
+        if (!((g_sel == F_AIM || g_sel == F_BOT) && !has_offsets()))
+            g_on[g_sel] = !g_on[g_sel];
+    }
+    if (pressed & (BTN_UP | BTN_DOWN | BTN_CROSS)) show_item();
+}
+
 static void on_pad(OrbisPadData *d) {
     static uint32_t prev = 0;
-    static int bot_on = 0;
     uint32_t now = d->buttons, pressed = now & ~prev;
     prev = now;
 
-    if (pressed & BTN_TOUCH) bot_on = !bot_on;
-    if (pressed & BTN_L3) start_macro(&M_MUSTY);      // manual musty
+    if (pressed & BTN_TOUCH) {
+        g_menu = !g_menu;
+        g_macro = 0;
+        if (g_menu) show_item();
+        else Notify(TEX_ICON_SYSTEM, "RL Menu zu");
+    }
+    if (g_menu) {                    // the game gets no input meanwhile
+        menu_input(pressed);
+        d->buttons = 0;
+        d->leftStick.x = d->leftStick.y = 128;
+        d->rightStick.x = d->rightStick.y = 128;
+        d->analogButtons.l2 = d->analogButtons.r2 = 0;
+        return;
+    }
 
-    // state-based features need proven offline
-    State s;
-    int ok = is_offline() && read_state(&s);
-    if (!ok) bot_on = 0;
+    if ((pressed & BTN_L3)    && g_on[F_MUSTY])  start_macro(&M_MUSTY);
+    if ((pressed & BTN_UP)    && g_on[F_FRONT])  start_macro(&M_FRONTFLIP);
+    if ((pressed & BTN_DOWN)  && g_on[F_HALF])   start_macro(&M_HALFFLIP);
+    if ((pressed & BTN_RIGHT) && g_on[F_SPEED])  start_macro(&M_SPEEDFLIP);
+    if ((pressed & BTN_LEFT)  && g_on[F_WAVE])   start_macro(&M_WAVEDASH);
+    if ((pressed & BTN_L1)    && g_on[F_AERIAL]) start_macro(&M_FASTAERIAL);
 
     if (run_macro(d)) return;
-    if (bot_on) bot(d, &s);
-    else if (ok && (now & BTN_R1)) aim(d, &s);
+    if (g_on[F_BOOST] && d->analogButtons.r2 > 240) d->buttons |= BTN_CIRCLE;
+
+    // state-based features need offsets and proven offline
+    State st;
+    if (!(g_on[F_BOT] || g_on[F_AIM])) return;
+    if (!is_offline() || !read_state(&st)) return;
+    if (g_on[F_BOT]) bot(d, &st);
+    else if (now & BTN_R1) aim(d, &st);
 }
 
-// ---------- hooks ----------
-int32_t (*scePadReadState)(int32_t, OrbisPadData *);
-int32_t (*scePadRead)(int32_t, OrbisPadData *, int32_t);
+// ---------- hooks (method taken from gamepad_helper) ----------
+// scePadRead/ReadState are tiny wrappers around the *Ext functions, so their
+// original code can't be called from a detour. Patch *Ext and call it directly.
+int32_t scePadRead(int32_t handle, OrbisPadData *data, int32_t num);
+int32_t scePadReadState(int32_t handle, OrbisPadData *data);
+int32_t scePadReadExt(int32_t handle, OrbisPadData *data, int32_t num);
+int32_t scePadReadStateExt(int32_t handle, OrbisPadData *data);
+const char *sceKernelGetFsSandboxRandomWord(void);
 
-HOOK_INIT(scePadReadState);
 HOOK_INIT(scePadRead);
+HOOK_INIT(scePadReadState);
+static Patcher g_patchRead, g_patchState;
 
-int32_t scePadReadState_hook(int32_t handle, OrbisPadData *data) {
-    int32_t ret = HOOK_CONTINUE(scePadReadState,
-        int32_t (*)(int32_t, OrbisPadData *), handle, data);
-    if (ret == 0 && data) on_pad(data);
+int32_t scePadRead_hook(int32_t handle, OrbisPadData *data, int32_t num) {
+    int32_t ret = scePadReadExt(handle, data, num);
+    for (int i = 0; data && i < ret; i++) on_pad(&data[i]);
     return ret;
 }
 
-int32_t scePadRead_hook(int32_t handle, OrbisPadData *data, int32_t num) {
-    int32_t ret = HOOK_CONTINUE(scePadRead,
-        int32_t (*)(int32_t, OrbisPadData *, int32_t), handle, data, num);
-    if (ret > 0 && data) on_pad(&data[ret - 1]);
+int32_t scePadReadState_hook(int32_t handle, OrbisPadData *data) {
+    int32_t ret = scePadReadStateExt(handle, data);
+    if (ret == 0 && data) on_pad(data);
     return ret;
 }
 
 s32 attr_public plugin_load(s32 argc, const char *argv[]) {
     struct proc_info info;
+    char module[256];
     int h = 0;
 
     boot_ver();
@@ -290,19 +368,28 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
         strcmp(info.version, CFG_VERSION) == 0)
         g_base = info.base_address;
 
-    sys_dynlib_load_prx("libScePad.sprx", &h);
-    sys_dynlib_dlsym(h, "scePadReadState", &scePadReadState);
-    sys_dynlib_dlsym(h, "scePadRead", &scePadRead);
-    if (!scePadReadState || !scePadRead) return -1;
+    snprintf(module, sizeof(module), "/%s/common/lib/libScePad.sprx",
+             sceKernelGetFsSandboxRandomWord());
+    sys_dynlib_load_prx(module, &h);
 
-    HOOK32(scePadReadState);
+    uint8_t xor_ecx[5] = {0x31, 0xC9, 0x90, 0x90, 0x90};
+    uint8_t xor_edx[5] = {0x31, 0xD2, 0x90, 0x90, 0x90};
+    Patcher_Construct(&g_patchRead);
+    Patcher_Construct(&g_patchState);
+    Patcher_Install_Patch(&g_patchRead, (uint64_t)scePadReadExt, xor_ecx, sizeof(xor_ecx));
+    Patcher_Install_Patch(&g_patchState, (uint64_t)scePadReadStateExt, xor_edx, sizeof(xor_edx));
+
     HOOK32(scePadRead);
+    HOOK32(scePadReadState);
+    Notify(TEX_ICON_SYSTEM, "rl_aim geladen\nTouchpad = Menu");
     return 0;
 }
 
 s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
-    UNHOOK(scePadReadState);
     UNHOOK(scePadRead);
+    UNHOOK(scePadReadState);
+    Patcher_Destroy(&g_patchRead);
+    Patcher_Destroy(&g_patchState);
     return 0;
 }
 

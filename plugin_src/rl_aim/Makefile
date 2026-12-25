@@ -1,1 +1,1 @@
-include ../button_swap/Makefile
+include ../gamepad_helper/Makefile
