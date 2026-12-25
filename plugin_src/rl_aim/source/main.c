@@ -305,6 +305,10 @@ static void recover(OrbisPadData *d, const Car *c) {
         d->buttons |= BTN_SQUARE;
         d->leftStick.x = axis(-c->roll * 1.5f);
     } else d->leftStick.x = axis(wrap(vyaw - c->yaw) * 1.5f);
+    if (c->pos.z < 70.0f && c->vel.z < 0 && fabsf(c->roll) < 0.35f) {
+        d->buttons |= BTN_SQUARE;                   // land in a powerslide
+        d->leftStick.x = 128;
+    }
 }
 
 // ---------- wavedash: ground and wall (thresholds need tuning) ----------
@@ -472,6 +476,30 @@ static void log_save(void) {
 
 static int g_air_wall = 0;
 
+// ---------- small boost pads (RLBot wiki, standard maps) ----------
+static const short PADS[28][2] = {
+    {0,-4240},{-1792,-4184},{1792,-4184},{-940,-3308},{940,-3308},{0,-2816},
+    {-3584,-2484},{3584,-2484},{-1788,-2300},{1788,-2300},{-2048,-1036},{0,-1024},
+    {2048,-1036},{-1024,0},{1024,0},{-2048,1036},{0,1024},{2048,1036},{-1788,2300},
+    {1788,2300},{-3584,2484},{3584,2484},{0,2816},{-940,3310},{940,3308},
+    {-1792,4184},{1792,4184},{0,4240}};
+
+// bend the path over a small pad that lies almost on the way
+static V3 via_pad(const Car *c, V3 tgt) {
+    float total = dist2d(c->pos, tgt), best = 250.0f;
+    V3 out = tgt;
+    if (c->boost > 0.7f || total < 1200.0f) return tgt;
+    for (int i = 0; i < 28; i++) {
+        V3 q = {PADS[i][0], PADS[i][1], 0};
+        float a = dist2d(c->pos, q), b = dist2d(q, tgt), extra = a + b - total;
+        float ang = fabsf(wrap(atan2f(q.y - c->pos.y, q.x - c->pos.x) - c->yaw));
+        if (a > 250.0f && a < total - 300.0f && ang < 0.5f && extra < best) {
+            best = extra; out = q;
+        }
+    }
+    return out;
+}
+
 // ---------- the bot ----------
 static void bot(OrbisPadData *d, const State *s) {
     const Car *me = &s->me;
@@ -608,13 +636,27 @@ static void bot(OrbisPadData *d, const State *s) {
         g_mode = 5;
         tgt = big_pad(me->pos, dir);
         may_hit = 0;
-    } else {                                          // 5. rotate back / shadow
+    } else {                                          // 5. shadow / far post
         g_mode = 6;
-        tgt.x = clampf(s->ball.x * 0.35f, -700, 700);
-        tgt.y = clampf(s->ball.y - dir * 2200.0f, -GOAL_Y + 300, GOAL_Y - 300);
+        float own_y = -dir * GOAL_Y;
+        int between = (s->ball.y - me->pos.y) * dir > 0;   // we are on our side of the ball
+        if (!between) {                                    // rotate out to the far post
+            tgt.x = s->ball.x > 0 ? -800.0f : 800.0f;
+            tgt.y = own_y + dir * 350.0f;
+            want = 2300.0f;
+        } else {                                           // shadow: stay ball-to-goal
+            float gx = -s->ball.x, gy = own_y - s->ball.y, gl = hypotf(gx, gy) + 1;
+            float gap = clampf(gl * 0.45f, 500.0f, 1600.0f);
+            tgt.x = s->ball.x + gx / gl * gap;
+            tgt.y = s->ball.y + gy / gl * gap;
+            float d_t = dist2d(me->pos, tgt);
+            want = clampf(hypotf(s->bvel.x, s->bvel.y) + (d_t - 200.0f) * 1.5f, 300.0f, 2300.0f);
+        }
         tgt.z = 0;
-        want = dist2d(me->pos, tgt) * 1.5f;
-        may_hit = !goalside ? 0 : 1;
+        may_hit = between;
+        if (between && my_d < 900.0f && s->ball.z < 250.0f) {   // close enough: challenge
+            tgt = hit; tgt.z = 0; want = 2300.0f;
+        }
     }
 
     if (shoot) {
@@ -639,6 +681,7 @@ static void bot(OrbisPadData *d, const State *s) {
     if (!climb) tgt.x = clampf(tgt.x, -SIDE_X + 150, SIDE_X - 150);
     tgt.y = clampf(tgt.y, -GOAL_Y + 60, GOAL_Y - 60);
 
+    if (!climb && (g_mode == 6 || (g_mode == 4 && my_d > 2500.0f))) tgt = via_pad(me, tgt);
     float err = wrap(atan2f(tgt.y - me->pos.y, tgt.x - me->pos.x) - me->yaw);
     float to_tgt = dist2d(me->pos, tgt);
     d->leftStick.x = axis(steer_to(me, tgt));
@@ -664,6 +707,9 @@ static void bot(OrbisPadData *d, const State *s) {
         } else if (my_d < 330 && height > 130 && height < 300 && fabsf(ball_a) < 0.4f &&
                    shot_err < 1.0f) {
             d->buttons |= BTN_CROSS;
+        } else if (opp_d < 650.0f && my_d < 380.0f && height < 150 && fabsf(ball_a) < 0.7f &&
+                   (s->ball.y - me->pos.y) * dir > 0) {
+            start_flip(ball_a);                       // 50/50: go through the ball first
         } else if (my_d < clampf(speed * 0.12f + 180.0f, 220.0f, 390.0f) && height < 140 &&
                    fabsf(ball_a) < 1.3f && (shot_err < 0.55f || (save && shot_err < 1.5f))) {
             start_flip(ball_a);                       // power shot / side flip into the ball
