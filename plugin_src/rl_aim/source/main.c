@@ -40,6 +40,7 @@ static uint64_t OFF_ROTATION = UNSET;  // int32[3] pitch,yaw,roll in actor
 #define INVERT_STEER 0
 
 #define BTN_L3     0x0002
+#define BTN_R3     0x0004
 #define BTN_L2     0x0100
 #define BTN_R2     0x0200
 #define BTN_R1     0x0800
@@ -293,10 +294,101 @@ static void menu_input(uint32_t pressed) {
     if (pressed & (BTN_UP | BTN_DOWN | BTN_CROSS)) show_item();
 }
 
+// ---------- data collector: finds UE3 GNames / GObjects at runtime ----------
+// Range = RW segment of the user's decrypted eboot.bin (program headers).
+#define DATA_RVA   0x2e00000ULL
+#define DATA_END   0x30391c8ULL
+
+static int has_text(uint64_t entry, const char *txt, int *off, int *wide) {
+    uint8_t buf[0x40];
+    int len = (int)strlen(txt);
+    if (!rd(entry, buf, sizeof(buf))) return 0;
+    for (int w = 0; w < 2; w++) {
+        for (int o = 0; o + (len + 1) * (w + 1) <= (int)sizeof(buf); o++) {
+            int k = 0;
+            while (k <= len && buf[o + k * (w + 1)] == (uint8_t)txt[k] &&
+                   (!w || buf[o + k * 2 + 1] == 0)) k++;
+            if (k > len) { *off = o; *wide = w; return 1; }
+        }
+    }
+    return 0;
+}
+
+static void hex_line(FILE *f, const char *tag, int idx, uint64_t addr, int n) {
+    uint8_t buf[0x100];
+    if (n > (int)sizeof(buf) || !rd(addr, buf, n)) return;
+    fprintf(f, "%s %d @%llx:", tag, idx, (unsigned long long)addr);
+    for (int i = 0; i < n; i++) fprintf(f, "%s%02x", (i % 8) ? "" : " ", buf[i]);
+    fprintf(f, "\n");
+}
+
+static void collect(void) {
+    struct proc_info info;
+    if (sys_sdk_proc_info(&info) != 0) return;
+    FILE *f = fopen("/data/rl_aim_dump.txt", "w");
+    if (!f) { Notify(TEX_ICON_SYSTEM, "Datei nicht schreibbar"); return; }
+    Notify(TEX_ICON_SYSTEM, "Sammle Daten, bitte warten");
+
+    uint64_t base = info.base_address;
+    int found_names = 0, found_objs = 0;
+    fprintf(f, "title=%s version=%s base=%llx\n", info.titleid, info.version,
+            (unsigned long long)base);
+
+    for (uint64_t a = base + DATA_RVA; a + 16 <= base + DATA_END; a += 8) {
+        struct { uint64_t data; int32_t num, max; } arr;
+        if (!rd(a, &arr, sizeof(arr))) continue;
+        if (arr.num < 1000 || arr.max < arr.num || arr.max > 4000000) continue;
+        if (arr.data < 0x10000 || (arr.data & 7)) continue;
+
+        uint64_t e[2];
+        int off, wide, off2, wide2;
+        if (!rd(arr.data, e, sizeof(e))) continue;
+
+        if (found_names < 3 && has_text(e[0], "None", &off, &wide) &&
+            has_text(e[1], "ByteProperty", &off2, &wide2)) {
+            fprintf(f, "GNAMES rva=%llx num=%d off=%d wide=%d\n",
+                    (unsigned long long)(a - base), arr.num, off, wide);
+            for (int i = 0; i < 40; i++) {
+                uint64_t p;
+                if (rd(arr.data + i * 8ULL, &p, 8)) hex_line(f, "N", i, p, 0x40);
+            }
+            found_names++;
+        } else if (found_objs < 3 && arr.num > 20000) {
+            int good = 0;
+            for (int i = 0; i < 200; i++) {
+                uint64_t obj, vt;
+                if (rd(arr.data + i * 8ULL, &obj, 8) && rd(obj, &vt, 8) &&
+                    vt >= base && vt < base + DATA_END) good++;
+            }
+            if (good < 150) continue;
+            fprintf(f, "GOBJECTS rva=%llx num=%d good=%d\n",
+                    (unsigned long long)(a - base), arr.num, good);
+            for (int i = 0; i < 60; i++) {
+                uint64_t obj;
+                if (rd(arr.data + i * 8ULL, &obj, 8)) hex_line(f, "O", i, obj, 0x100);
+            }
+            found_objs++;
+        }
+        fflush(f);
+    }
+    fprintf(f, "done names=%d objects=%d\n", found_names, found_objs);
+    fclose(f);
+    Notify(TEX_ICON_SYSTEM, "Fertig: Namen %d, Objekte %d\n/data/rl_aim_dump.txt",
+           found_names, found_objs);
+}
+
 static void on_pad(OrbisPadData *d) {
     static uint32_t prev = 0;
     uint32_t now = d->buttons, pressed = now & ~prev;
     prev = now;
+
+    // L3 + R3 together = collect data
+    if ((now & (BTN_L3 | BTN_R3)) == (BTN_L3 | BTN_R3) &&
+        (pressed & (BTN_L3 | BTN_R3))) {
+        g_macro = 0;
+        collect();
+        return;
+    }
 
     if (pressed & BTN_TOUCH) {
         g_menu = !g_menu;
