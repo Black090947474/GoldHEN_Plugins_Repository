@@ -1,1 +1,2 @@
-include ../gamepad_helper/Makefile
+include ../button_swap/Makefile
+LDFLAGS += -lScePad
