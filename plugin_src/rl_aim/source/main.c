@@ -294,87 +294,131 @@ static void menu_input(uint32_t pressed) {
     if (pressed & (BTN_UP | BTN_DOWN | BTN_CROSS)) show_item();
 }
 
-// ---------- data collector: finds UE3 GNames / GObjects at runtime ----------
-// Range = RW segment of the user's decrypted eboot.bin (program headers).
-#define DATA_RVA   0x2e00000ULL
-#define DATA_END   0x30391c8ULL
+// ---------- data collector, stage 2: UE3 reflection + live objects ----------
+// Source: rl_aim_dump.txt from CUSA01433 v02.81 (user's console).
+// RVAs are module-relative; struct offsets were read from that dump.
+#define BUILD_TITLE     "CUSA01433"
+#define BUILD_VERSION   "02.81"
+#define RVA_GOBJECTS    0x2f76298ULL   // TArray<UObject*>
+#define RVA_GNAMES      0x2f762a8ULL   // TArray<FNameEntry*>
+#define NAMEENTRY_TEXT  0x18           // UTF-16
+#define UOBJ_OUTER      0x40
+#define UOBJ_NAME       0x48           // int32 index
+#define UOBJ_CLASS      0x50
 
-static int has_text(uint64_t entry, const char *txt, int *off, int *wide) {
-    uint8_t buf[0x40];
-    int len = (int)strlen(txt);
-    if (!rd(entry, buf, sizeof(buf))) return 0;
-    for (int w = 0; w < 2; w++) {
-        for (int o = 0; o + (len + 1) * (w + 1) <= (int)sizeof(buf); o++) {
-            int k = 0;
-            while (k <= len && buf[o + k * (w + 1)] == (uint8_t)txt[k] &&
-                   (!w || buf[o + k * 2 + 1] == 0)) k++;
-            if (k > len) { *off = o; *wide = w; return 1; }
-        }
+typedef struct { uint64_t data; int32_t num, max; } TArr;
+static TArr g_names, g_objs;
+
+static int name_of(uint64_t obj, char *out, int cap) {
+    int32_t idx;
+    uint64_t entry;
+    uint16_t c;
+    out[0] = 0;
+    if (!rd(obj + UOBJ_NAME, &idx, 4) || idx < 0 || idx >= g_names.num) return 0;
+    if (!rd(g_names.data + idx * 8ULL, &entry, 8)) return 0;
+    for (int i = 0; i < cap - 1; i++) {
+        if (!rd(entry + NAMEENTRY_TEXT + i * 2ULL, &c, 2)) return 0;
+        out[i] = (char)c;
+        out[i + 1] = 0;
+        if (!c) return 1;
     }
+    return 1;
+}
+
+static int listed(const char *s, const char *const *list) {
+    for (; *list; list++)
+        if (strcmp(s, *list) == 0) return 1;
     return 0;
 }
 
-static void hex_line(FILE *f, const char *tag, int idx, uint64_t addr, int n) {
+// classes/structs whose property layout we need
+static const char *const OWNERS[] = {
+    "Object", "Field", "Struct", "Actor", "Pawn", "Controller", "PlayerController",
+    "PlayerReplicationInfo", "Info", "ZoneInfo", "WorldInfo", "TeamInfo",
+    "GameReplicationInfo", "Vehicle", "SVehicle", "Vehicle_TA", "Car_TA",
+    "Ball_TA", "RBActor_TA", "CarComponent_TA", "CarComponent_Boost_TA",
+    "CarComponent_Jump_TA", "CarComponent_Dodge_TA", "CarComponent_DoubleJump_TA",
+    "PRI_TA", "PlayerController_TA", "GameEvent_TA", "GameEvent_Team_TA",
+    "GameEvent_Soccar_TA", "Team_TA", "Team_Soccar_TA", "VehicleInput",
+    "Vector", "Rotator", 0};
+
+// live objects to sample
+static const char *const LIVE[] = {
+    "WorldInfo", "Ball_TA", "Car_TA", "PlayerController_TA", "PRI_TA",
+    "CarComponent_Boost_TA", "CarComponent_Jump_TA", "CarComponent_Dodge_TA",
+    "Team_Soccar_TA", 0};
+
+static void dump_bytes(FILE *f, uint64_t addr, int n) {
     uint8_t buf[0x100];
-    if (n > (int)sizeof(buf) || !rd(addr, buf, n)) return;
-    fprintf(f, "%s %d @%llx:", tag, idx, (unsigned long long)addr);
-    for (int i = 0; i < n; i++) fprintf(f, "%s%02x", (i % 8) ? "" : " ", buf[i]);
-    fprintf(f, "\n");
+    for (int o = 0; o < n; o += 0x100) {
+        if (!rd(addr + o, buf, sizeof(buf))) break;
+        fprintf(f, " +%x:", o);
+        for (int i = 0; i < 0x100; i++) fprintf(f, "%s%02x", (i % 8) ? "" : " ", buf[i]);
+        fprintf(f, "\n");
+    }
 }
 
 static void collect(void) {
     struct proc_info info;
     if (sys_sdk_proc_info(&info) != 0) return;
-    FILE *f = fopen("/data/rl_aim_dump.txt", "w");
-    if (!f) { Notify(TEX_ICON_SYSTEM, "Datei nicht schreibbar"); return; }
-    Notify(TEX_ICON_SYSTEM, "Sammle Daten, bitte warten");
-
-    uint64_t base = info.base_address;
-    int found_names = 0, found_objs = 0;
-    fprintf(f, "title=%s version=%s base=%llx\n", info.titleid, info.version,
-            (unsigned long long)base);
-
-    for (uint64_t a = base + DATA_RVA; a + 16 <= base + DATA_END; a += 8) {
-        struct { uint64_t data; int32_t num, max; } arr;
-        if (!rd(a, &arr, sizeof(arr))) continue;
-        if (arr.num < 1000 || arr.max < arr.num || arr.max > 4000000) continue;
-        if (arr.data < 0x10000 || (arr.data & 7)) continue;
-
-        uint64_t e[2];
-        int off, wide, off2, wide2;
-        if (!rd(arr.data, e, sizeof(e))) continue;
-
-        if (found_names < 3 && has_text(e[0], "None", &off, &wide) &&
-            has_text(e[1], "ByteProperty", &off2, &wide2)) {
-            fprintf(f, "GNAMES rva=%llx num=%d off=%d wide=%d\n",
-                    (unsigned long long)(a - base), arr.num, off, wide);
-            for (int i = 0; i < 40; i++) {
-                uint64_t p;
-                if (rd(arr.data + i * 8ULL, &p, 8)) hex_line(f, "N", i, p, 0x40);
-            }
-            found_names++;
-        } else if (found_objs < 3 && arr.num > 20000) {
-            int good = 0;
-            for (int i = 0; i < 200; i++) {
-                uint64_t obj, vt;
-                if (rd(arr.data + i * 8ULL, &obj, 8) && rd(obj, &vt, 8) &&
-                    vt >= base && vt < base + DATA_END) good++;
-            }
-            if (good < 150) continue;
-            fprintf(f, "GOBJECTS rva=%llx num=%d good=%d\n",
-                    (unsigned long long)(a - base), arr.num, good);
-            for (int i = 0; i < 60; i++) {
-                uint64_t obj;
-                if (rd(arr.data + i * 8ULL, &obj, 8)) hex_line(f, "O", i, obj, 0x100);
-            }
-            found_objs++;
-        }
-        fflush(f);
+    if (strcmp(info.titleid, BUILD_TITLE) || strcmp(info.version, BUILD_VERSION)) {
+        Notify(TEX_ICON_SYSTEM, "Andere Spielversion: %s %s", info.titleid, info.version);
+        return;
     }
-    fprintf(f, "done names=%d objects=%d\n", found_names, found_objs);
+    uint64_t base = info.base_address;
+    if (!rd(base + RVA_GOBJECTS, &g_objs, sizeof(g_objs)) ||
+        !rd(base + RVA_GNAMES, &g_names, sizeof(g_names)) ||
+        g_objs.num < 1000 || g_objs.num > 2000000 || g_names.num < 1000) {
+        Notify(TEX_ICON_SYSTEM, "Objektliste nicht lesbar");
+        return;
+    }
+    FILE *f = fopen("/data/rl_aim_dump2.txt", "w");
+    if (!f) { Notify(TEX_ICON_SYSTEM, "Datei nicht schreibbar"); return; }
+    Notify(TEX_ICON_SYSTEM, "Sammle Daten, bitte warten (kann dauern)");
+    fprintf(f, "base=%llx objects=%d names=%d\n", (unsigned long long)base,
+            g_objs.num, g_names.num);
+
+    int props = 0, live = 0;
+    int per_class[16] = {0};
+    for (int i = 0; i < g_objs.num; i++) {
+        uint64_t obj, cls, outer;
+        char cname[64], oname[64], name[96];
+        if (!rd(g_objs.data + i * 8ULL, &obj, 8) || !obj) continue;
+        if (!rd(obj + UOBJ_CLASS, &cls, 8) || !name_of(cls, cname, sizeof(cname))) continue;
+        if (!rd(obj + UOBJ_OUTER, &outer, 8)) continue;
+        if (!name_of(obj, name, sizeof(name))) continue;
+
+        size_t len = strlen(cname);
+        if (len >= 8 && strcmp(cname + len - 8, "Property") == 0) {
+            if (name_of(outer, oname, sizeof(oname)) && listed(oname, OWNERS)) {
+                fprintf(f, "P %s.%s %s @%llx\n", oname, name, cname,
+                        (unsigned long long)obj);
+                dump_bytes(f, obj, 0x100);
+                props++;
+            }
+        } else if ((strcmp(cname, "Class") == 0 || strcmp(cname, "ScriptStruct") == 0) &&
+                   listed(name, OWNERS)) {
+            fprintf(f, "S %s %s @%llx\n", name, cname, (unsigned long long)obj);
+            dump_bytes(f, obj, 0x100);
+        } else if (strncmp(name, "Default__", 9) != 0) {
+            int k = 0;
+            while (LIVE[k] && strcmp(cname, LIVE[k])) k++;
+            int game = strncmp(cname, "GameEvent_", 10) == 0;
+            if (game) k = 15;
+            if (game || (k < 15 && LIVE[k])) {
+                if (per_class[k] >= 4) continue;
+                per_class[k]++;
+                fprintf(f, "L %s %s @%llx index=%d\n", cname, name,
+                        (unsigned long long)obj, i);
+                dump_bytes(f, obj, 0x900);
+                live++;
+            }
+        }
+    }
+    fprintf(f, "done props=%d live=%d\n", props, live);
     fclose(f);
-    Notify(TEX_ICON_SYSTEM, "Fertig: Namen %d, Objekte %d\n/data/rl_aim_dump.txt",
-           found_names, found_objs);
+    Notify(TEX_ICON_SYSTEM, "Fertig: Werte %d, Spielobjekte %d\n/data/rl_aim_dump2.txt",
+           props, live);
 }
 
 static void on_pad(OrbisPadData *d) {
