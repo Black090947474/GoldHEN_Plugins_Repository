@@ -1,0 +1,307 @@
+// rl_aim - Rocket League (PS4) OFFLINE bot + ball assist, GoldHEN plugin
+// Status: never compiled, never tested in-game.
+#include <math.h>
+#include <stdint.h>
+#include <orbis/_types/pad.h>
+#include "plugin_common.h"
+#include "Common.h"
+
+attr_public const char *g_pluginName = "rl_aim";
+attr_public const char *g_pluginDesc = "Rocket League offline ball assist";
+attr_public const char *g_pluginAuth = "prism";
+attr_public u32 g_pluginVersion = 0x00000100;
+
+// ---------- BUILD-DEPENDENT VALUES (all UNKNOWN) ----------
+// UNSET is different from a real 0. RVA = relative to the eboot base.
+#define UNSET UINT64_MAX
+#define MAX_CHAIN 6
+
+typedef struct { uint64_t rva; int n; uint64_t off[MAX_CHAIN]; } Chain;
+
+static const char *CFG_TITLE_ID = "";   // e.g. "CUSAxxxxx", shown by your console
+static const char *CFG_VERSION  = "";   // game update version
+
+static Chain CFG_WORLDINFO = { UNSET, 0, {0} };  // -> WorldInfo
+static Chain CFG_BALL      = { UNSET, 0, {0} };  // -> ball actor
+static Chain CFG_CAR       = { UNSET, 0, {0} };  // -> your car actor
+
+static uint64_t OFF_NETMODE  = UNSET;  // uint8 in WorldInfo
+static uint64_t OFF_LOCATION = UNSET;  // float[3] in actor
+static uint64_t OFF_VELOCITY = UNSET;  // float[3] in actor
+static uint64_t OFF_ROTATION = UNSET;  // int32[3] pitch,yaw,roll in actor
+
+// ---------- TUNING (assumptions, adjust after testing) ----------
+#define NETMODE_STANDALONE 0      // UE3 NM_Standalone = offline
+#define GRAVITY_Z   (-650.0f)     // default gravity, mutators change it
+#define BALL_REST_Z 93.0f
+#define CAR_SPEED   1400.0f       // used for the intercept estimate
+#define STEER_GAIN  2.0f
+#define INVERT_STEER 0
+
+#define BTN_L3     0x0002
+#define BTN_L2     0x0100
+#define BTN_R2     0x0200
+#define BTN_R1     0x0800
+#define BTN_CIRCLE 0x2000   // boost (default bindings assumed)
+#define BTN_CROSS  0x4000   // jump
+#define BTN_SQUARE 0x8000   // powerslide / air roll
+#define BTN_TOUCH  0x100000 // bot on/off
+
+// bot tuning (assumptions)
+#define GOAL_Y       5120.0f  // standard arena
+#define ATTACK_SIGN  1.0f     // flip to -1.0f if it shoots at your own goal
+
+// ---------- safe reads ----------
+static uint64_t g_base = 0;
+
+static int readable(uint64_t a, size_t n) {
+    void *start = 0, *end = 0;
+    int prot = 0;
+    if (a < 0x10000) return 0;
+    if (sceKernelQueryMemoryProtection((void *)a, &start, &end, &prot) != 0) return 0;
+    return (prot & 1) && a + n <= (uint64_t)end;
+}
+
+static int rd(uint64_t a, void *out, size_t n) {
+    if (!readable(a, n)) return 0;
+    memcpy(out, (const void *)a, n);
+    return 1;
+}
+
+static int resolve(const Chain *c, uint64_t *out) {
+    uint64_t p;
+    if (!g_base || c->rva == UNSET) return 0;
+    if (!rd(g_base + c->rva, &p, sizeof(p))) return 0;
+    for (int i = 0; i < c->n; i++)
+        if (!rd(p + c->off[i], &p, sizeof(p))) return 0;
+    if (!readable(p, 8)) return 0;
+    *out = p;
+    return 1;
+}
+
+// Fail closed: if "offline" cannot be proven, the aimbot stays off.
+static int is_offline(void) {
+    uint64_t wi;
+    uint8_t mode;
+    if (OFF_NETMODE == UNSET || !resolve(&CFG_WORLDINFO, &wi)) return 0;
+    if (!rd(wi + OFF_NETMODE, &mode, 1)) return 0;
+    return mode == NETMODE_STANDALONE;
+}
+
+typedef struct { float x, y, z; } Vec3;
+typedef struct { Vec3 ball, ballVel, car; int32_t rot[3]; } State;
+
+static int read_state(State *s) {
+    uint64_t ball, car;
+    if (OFF_LOCATION == UNSET || OFF_VELOCITY == UNSET || OFF_ROTATION == UNSET) return 0;
+    if (!resolve(&CFG_BALL, &ball) || !resolve(&CFG_CAR, &car)) return 0;
+    return rd(ball + OFF_LOCATION, &s->ball, sizeof(Vec3)) &&
+           rd(ball + OFF_VELOCITY, &s->ballVel, sizeof(Vec3)) &&
+           rd(car + OFF_LOCATION, &s->car, sizeof(Vec3)) &&
+           rd(car + OFF_ROTATION, s->rot, sizeof(s->rot));
+}
+
+// ---------- mechanic macros (all timings are guesses) ----------
+typedef struct { uint16_t ms; uint32_t btn; uint8_t lx, ly; } Step;
+typedef struct { const Step *steps; int count; } Macro;
+
+static const Step S_MUSTY[] = {
+    {120, BTN_CROSS, 128, 128}, {260, 0, 128, 0}, {50, 0, 128, 128},
+    {100, BTN_CROSS, 128, 255}, {500, 0, 128, 128}};
+static const Step S_FRONTFLIP[] = {
+    {80, BTN_CROSS, 128, 128}, {60, 0, 128, 0},
+    {80, BTN_CROSS, 128, 0}, {700, 0, 128, 128}};
+static const Step S_HALFFLIP[] = {
+    {80, BTN_CROSS, 128, 255}, {60, 0, 128, 255}, {90, BTN_CROSS, 128, 255},
+    {250, BTN_CIRCLE, 128, 0}, {350, BTN_SQUARE, 255, 0}, {200, 0, 128, 128}};
+
+#define MACRO(a) { a, (int)(sizeof(a) / sizeof(a[0])) }
+static const Macro M_MUSTY     = MACRO(S_MUSTY);
+static const Macro M_FRONTFLIP = MACRO(S_FRONTFLIP);
+static const Macro M_HALFFLIP  = MACRO(S_HALFFLIP);
+
+static const Macro *g_macro = 0;
+static uint64_t g_macro_start = 0;
+
+static void start_macro(const Macro *m) {
+    if (g_macro) return;
+    g_macro = m;
+    g_macro_start = sceKernelGetProcessTime();
+}
+
+static int run_macro(OrbisPadData *d) {
+    if (!g_macro) return 0;
+    uint64_t ms = (sceKernelGetProcessTime() - g_macro_start) / 1000, end = 0;
+    for (int i = 0; i < g_macro->count; i++) {
+        const Step *st = &g_macro->steps[i];
+        end += st->ms;
+        if (ms < end) {
+            d->buttons &= ~(BTN_CROSS | BTN_CIRCLE | BTN_SQUARE);
+            d->buttons |= st->btn;
+            d->leftStick.x = st->lx;
+            d->leftStick.y = st->ly;
+            return 1;
+        }
+    }
+    g_macro = 0;
+    return 0;
+}
+
+// ---------- ball assist ----------
+static void aim(OrbisPadData *d, const State *s) {
+    float dx = s->ball.x - s->car.x, dy = s->ball.y - s->car.y;
+    float dist = sqrtf(dx * dx + dy * dy);
+    float t = fminf(dist / CAR_SPEED, 2.0f);
+
+    // predicted ball position (no wall bounces)
+    float px = s->ball.x + s->ballVel.x * t;
+    float py = s->ball.y + s->ballVel.y * t;
+    float pz = s->ball.z + s->ballVel.z * t + 0.5f * GRAVITY_Z * t * t;
+    if (pz < BALL_REST_Z) pz = BALL_REST_Z;
+
+    float yaw = s->rot[1] * (6.2831853f / 65536.0f);
+    float err = atan2f(py - s->car.y, px - s->car.x) - yaw;
+    err = atan2f(sinf(err), cosf(err));
+
+    float steer = fmaxf(-1.0f, fminf(1.0f, err * STEER_GAIN));
+    if (INVERT_STEER) steer = -steer;
+
+    d->leftStick.x = (uint8_t)(128.0f + steer * 127.0f);
+    d->analogButtons.r2 = 255;      // throttle
+
+    float height = s->ball.z - s->car.z;
+    if (dist < 180.0f && height > 100.0f && height < 250.0f)
+        start_macro(&M_MUSTY);                       // ball on car
+    else if (dist < 300.0f && pz - s->car.z > 150.0f && pz - s->car.z < 350.0f)
+        d->buttons |= BTN_CROSS;                     // simple jump hit
+}
+
+// ---------- bot ----------
+static float clamp1(float v) { return fmaxf(-1.0f, fminf(1.0f, v)); }
+static uint8_t axis(float v) { return (uint8_t)(128.0f + clamp1(v) * 127.0f); }
+
+static void bot(OrbisPadData *d, const State *s) {
+    static uint64_t air_start = 0;
+    uint64_t now = sceKernelGetProcessTime();
+
+    float dx = s->ball.x - s->car.x, dy = s->ball.y - s->car.y;
+    float dist = sqrtf(dx * dx + dy * dy);
+    float height = s->ball.z - s->car.z;
+    float t = fminf(dist / CAR_SPEED, 2.0f);
+    float px = s->ball.x + s->ballVel.x * t;
+    float py = s->ball.y + s->ballVel.y * t;
+
+    // drive to a point behind the ball, on the line to the opponent goal
+    float gx = -px, gy = ATTACK_SIGN * GOAL_Y - py;
+    float gl = sqrtf(gx * gx + gy * gy) + 1.0f;
+    float offset = fminf(dist * 0.4f, 900.0f);
+    float tx = px - gx / gl * offset, ty = py - gy / gl * offset;
+
+    float yaw = s->rot[1] * (6.2831853f / 65536.0f);
+    float err = atan2f(ty - s->car.y, tx - s->car.x) - yaw;
+    err = atan2f(sinf(err), cosf(err));
+    float steer = clamp1(err * STEER_GAIN) * (INVERT_STEER ? -1.0f : 1.0f);
+
+    // the bot owns the controls
+    d->buttons &= ~(BTN_CROSS | BTN_CIRCLE | BTN_SQUARE | BTN_L2);
+    d->leftStick.x = axis(steer);
+    d->leftStick.y = 128;
+    d->analogButtons.l2 = 0;
+    d->analogButtons.r2 = 255;
+    d->buttons |= BTN_R2;
+
+    // basic aerial: point the nose at the ball and boost
+    if (air_start) {
+        uint64_t ms = (now - air_start) / 1000;
+        float want = atan2f(height, dist + 1.0f);
+        float have = (int16_t)s->rot[0] * (6.2831853f / 65536.0f);
+        d->leftStick.y = axis((want - have) * 2.0f);  // down = nose up
+        if (ms < 120 || (ms > 200 && ms < 260)) d->buttons |= BTN_CROSS;
+        if (ms < 200) d->leftStick.y = 255;
+        if (ms >= 200 && ms < 260) { d->leftStick.x = 128; d->leftStick.y = 128; }
+        if (fabsf(want - have) < 0.5f) d->buttons |= BTN_CIRCLE;
+        if (ms > 2000 || (ms > 600 && s->car.z < 30.0f)) air_start = 0;
+        return;
+    }
+    if (s->car.z > 30.0f) return;                     // airborne or on a wall
+
+    if (fabsf(err) > 2.6f && dist > 800.0f) start_macro(&M_HALFFLIP);
+    else if (fabsf(err) > 1.4f) d->buttons |= BTN_SQUARE;   // powerslide turn
+    else if (dist < 180.0f && height > 100.0f && height < 250.0f)
+        start_macro(&M_MUSTY);
+    else if (height > 350.0f && dist < 1500.0f && fabsf(err) < 0.25f)
+        air_start = now;
+    else if (dist < 300.0f && height > 120.0f && height < 320.0f)
+        d->buttons |= BTN_CROSS;                      // jump shot
+    else if (dist < 350.0f && height < 120.0f && fabsf(err) < 0.3f)
+        start_macro(&M_FRONTFLIP);                    // flip shot
+    else if (dist > 2000.0f && fabsf(err) < 0.2f)
+        d->buttons |= BTN_CIRCLE;                     // boost
+}
+
+static void on_pad(OrbisPadData *d) {
+    static uint32_t prev = 0;
+    static int bot_on = 0;
+    uint32_t now = d->buttons, pressed = now & ~prev;
+    prev = now;
+
+    if (pressed & BTN_TOUCH) bot_on = !bot_on;
+    if (pressed & BTN_L3) start_macro(&M_MUSTY);      // manual musty
+
+    // state-based features need proven offline
+    State s;
+    int ok = is_offline() && read_state(&s);
+    if (!ok) bot_on = 0;
+
+    if (run_macro(d)) return;
+    if (bot_on) bot(d, &s);
+    else if (ok && (now & BTN_R1)) aim(d, &s);
+}
+
+// ---------- hooks ----------
+int32_t (*scePadReadState)(int32_t, OrbisPadData *);
+int32_t (*scePadRead)(int32_t, OrbisPadData *, int32_t);
+
+HOOK_INIT(scePadReadState);
+HOOK_INIT(scePadRead);
+
+int32_t scePadReadState_hook(int32_t handle, OrbisPadData *data) {
+    int32_t ret = HOOK_CONTINUE(scePadReadState,
+        int32_t (*)(int32_t, OrbisPadData *), handle, data);
+    if (ret == 0 && data) on_pad(data);
+    return ret;
+}
+
+int32_t scePadRead_hook(int32_t handle, OrbisPadData *data, int32_t num) {
+    int32_t ret = HOOK_CONTINUE(scePadRead,
+        int32_t (*)(int32_t, OrbisPadData *, int32_t), handle, data, num);
+    if (ret > 0 && data) on_pad(&data[ret - 1]);
+    return ret;
+}
+
+s32 attr_public plugin_load(s32 argc, const char *argv[]) {
+    struct proc_info info;
+    int h = 0;
+
+    boot_ver();
+    // eboot base is only trusted if title id AND version match the config
+    if (sys_sdk_proc_info(&info) == 0 &&
+        strcmp(info.titleid, CFG_TITLE_ID) == 0 &&
+        strcmp(info.version, CFG_VERSION) == 0)
+        g_base = info.base_address;
+
+    sys_dynlib_load_prx("libScePad.sprx", &h);
+    sys_dynlib_dlsym(h, "scePadReadState", &scePadReadState);
+    sys_dynlib_dlsym(h, "scePadRead", &scePadRead);
+    if (!scePadReadState || !scePadRead) return -1;
+
+    HOOK32(scePadReadState);
+    HOOK32(scePadRead);
+    return 0;
+}
+
+s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
+    UNHOOK(scePadReadState);
+    UNHOOK(scePadRead);
+    return 0;
+}
